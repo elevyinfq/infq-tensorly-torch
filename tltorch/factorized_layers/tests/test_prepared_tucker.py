@@ -55,3 +55,57 @@ def test_preparation_rejects_unsupported_layers_and_hooks():
     handle.remove()
     with pytest.raises(ValueError, match='single FactorizedConv'):
         prepare_tucker_conv2d(torch.nn.Conv2d(3, 4, 3).eval())
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+@pytest.mark.parametrize('bias', [False, True])
+def test_optional_rank_alignment_preserves_outputs_and_snapshot(dtype, bias):
+    torch.manual_seed(123)
+    layer = FactorizedConv(5, 7, (3, 3), factorization='Tucker', rank=(5, 3, 3, 3),
+                           stride=2, padding=1, bias=bias, dtype=dtype).eval()
+    layer.reset_parameters(std=0.1)
+    plain = prepare_tucker_conv2d(layer)
+    aligned = prepare_tucker_conv2d(layer, rank_alignment=4)
+    assert aligned.input_weight.shape == (4, 5, 1, 1)
+    assert aligned.spatial_weight.shape == (8, 4, 3, 3)
+    assert aligned.output_weight.shape == (7, 8, 1, 1)
+    for tensor in aligned.buffers():
+        assert tensor.dtype == dtype and tensor.device == layer.weight.core.device
+    x = torch.randn(2, 5, 13, 13, dtype=dtype).to(memory_format=torch.channels_last)
+    torch.testing.assert_close(aligned(x), plain(x), rtol=1e-5, atol=1e-6)
+    assert torch.count_nonzero(aligned.input_weight[3:]) == 0
+    assert torch.count_nonzero(aligned.spatial_weight[5:]) == 0
+    assert torch.count_nonzero(aligned.spatial_weight[:, 3:]) == 0
+    assert torch.count_nonzero(aligned.output_weight[:, 5:]) == 0
+    with torch.no_grad(): layer.weight.core.add_(1)
+    torch.testing.assert_close(aligned(x), plain(x), rtol=1e-5, atol=1e-6)
+
+
+def test_rank_alignment_noop_and_validation():
+    layer = FactorizedConv(4, 6, (3, 3), factorization='Tucker', rank=(4, 2, 3, 3)).eval()
+    layer.reset_parameters(std=0.1)
+    plain = prepare_tucker_conv2d(layer)
+    aligned = prepare_tucker_conv2d(layer, rank_alignment=2)
+    for name in ('input_weight', 'spatial_weight', 'output_weight'):
+        assert getattr(plain, name).shape == getattr(aligned, name).shape
+        torch.testing.assert_close(getattr(plain, name), getattr(aligned, name), rtol=0, atol=0)
+    for value in (0, -1, True, 1.5, '8'):
+        with pytest.raises(ValueError, match='rank_alignment'):
+            prepare_tucker_conv2d(layer, rank_alignment=value)
+    with pytest.raises(ValueError, match='factorized'):
+        prepare_tucker_conv2d(layer, 'reconstructed', rank_alignment=8)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_alignment_cuda_fp16_channels_last():
+    layer = FactorizedConv(128, 256, (3, 3), stride=2, padding=1,
+                           factorization='Tucker', rank=(149, 74, 3, 3),
+                           bias=True, device='cuda', dtype=torch.float16).eval()
+    layer.reset_parameters(std=0.02)
+    plain = prepare_tucker_conv2d(layer).to(memory_format=torch.channels_last)
+    aligned = prepare_tucker_conv2d(layer, rank_alignment=8).to(memory_format=torch.channels_last)
+    x = torch.randn(1, 128, 28, 28, device='cuda', dtype=torch.float16).to(memory_format=torch.channels_last)
+    assert aligned.spatial_weight.shape == (152, 80, 3, 3)
+    assert aligned.spatial_weight.is_contiguous(memory_format=torch.channels_last)
+    assert all(t.device.type == 'cuda' and t.dtype == torch.float16 for t in aligned.buffers())
+    torch.testing.assert_close(aligned(x), plain(x), rtol=0.01, atol=0.001)

@@ -288,3 +288,9 @@ supported; other layers retain their existing execution paths. The two
 implementations associate operations differently, so expect small
 precision-dependent output differences and measure latency for the actual
 model, hardware, and input shape.
+
+For the factorized snapshot only, `rank_alignment=8` rounds each channel
+rank up to a multiple of eight by padding its prepared weights with zeros.
+This is optional: padding adds storage and computation and its latency effect
+depends on the device and shape. Floating-point results can also change with
+the selected convolution kernels. The default leaves ranks unchanged.
