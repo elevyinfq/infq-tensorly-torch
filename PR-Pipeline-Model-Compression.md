@@ -260,3 +260,31 @@ CUDA behavior and the real-model experiment had not been verified in that inspec
 Keep detailed commands and probe outputs in the implementation review notes. The acceptance criteria for this feature remain the behaviors and tests described in this document.
 
 Reference sources: [linear conversion](tltorch/factorized_layers/factorized_linear.py), [convolution conversion](tltorch/factorized_layers/factorized_convolution.py), [torchvision ResNet-18](https://docs.pytorch.org/vision/stable/models/generated/torchvision.models.resnet18.html), and [ImageNetV2](https://github.com/modestyachts/ImageNetV2).
+
+### Frozen Tucker Conv2d inference snapshots
+
+For a single evaluated Tucker `FactorizedConv`, `prepare_tucker_conv2d` can
+materialize a separate inference snapshot. The factorized form precomputes the
+spatial kernel and applies three Conv2d operations. The reconstructed form
+materializes the full kernel once and is a useful dense control built from the
+same factors:
+
+```python
+from tltorch.factorized_layers import prepare_tucker_conv2d
+
+source_layer.eval()
+prepared = prepare_tucker_conv2d(source_layer, implementation="factorized")
+# Alternatively: implementation="reconstructed"
+output = prepared(input_tensor)
+```
+
+The snapshot owns frozen copies of its weights and bias. It does not follow
+later changes to the source; prepare a new snapshot after updating the source.
+It contains no trainable parameters and rejects training mode. Keep the source
+layer for training and factor gradients. Input gradients through the snapshot
+are supported. Preparation rejects forward hooks, because they can change the
+source layer's result. Only single, two-dimensional Tucker convolutions are
+supported; other layers retain their existing execution paths. The two
+implementations associate operations differently, so expect small
+precision-dependent output differences and measure latency for the actual
+model, hardware, and input shape.
