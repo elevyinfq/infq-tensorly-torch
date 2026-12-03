@@ -22,11 +22,14 @@ import time
 
 def parse_variant(value):
     fields = value.split(":")
-    if (len(fields) != 4 or not fields[0] or fields[1] not in ("fp32", "fp16", "bf16")
+    if (len(fields) not in (4, 5) or not fields[0] or fields[1] not in ("fp32", "fp16", "bf16")
             or fields[2] not in ("nchw", "channels_last")
-            or fields[3] not in ("eager", "compile", "graph", "compile_graph")):
-        raise argparse.ArgumentTypeError("variant must be name:fp32|fp16|bf16:nchw|channels_last:eager|compile|graph|compile_graph")
-    return dict(zip(("name", "precision", "layout", "execution"), fields))
+            or fields[3] not in ("eager", "compile", "graph", "compile_graph")
+            or (len(fields) == 5 and fields[4] not in ("plain", "fold"))):
+        raise argparse.ArgumentTypeError("variant must be name:precision:layout:execution[:plain|fold]")
+    if len(fields) == 4:
+        fields.append("plain")
+    return dict(zip(("name", "precision", "layout", "execution", "normalization"), fields))
 
 
 def rotated_order(names, iteration, process_index=0):
@@ -44,7 +47,7 @@ def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", choices=("resnet18", "wide_resnet101_2"), required=True)
     p.add_argument("--variant", type=parse_variant, action="append", required=True,
-                   help="Repeat for each name:precision:layout:execution")
+                   help="Repeat for each name:precision:layout:execution[:plain|fold]")
     p.add_argument("--output", type=Path, required=True, help="New JSON file; existing files are never overwritten")
     p.add_argument("--weights", choices=("v1", "v2", "random"), default="v1")
     p.add_argument("--device", default="cuda:0")
@@ -121,10 +124,35 @@ def provenance(torch, device):
     return info
 
 
+def fold_resnet_batch_norm(torch, model):
+    """Fuse eval-mode ResNet convolutions and batch norms, including shortcuts.
+
+    Mutates the supplied model. Call before casting weights to deployment precision.
+    """
+    if model.training:
+        raise ValueError("batch norm folding requires eval mode")
+    for module in model.modules():
+        for suffix in ("1", "2", "3"):
+            conv_name, bn_name = "conv" + suffix, "bn" + suffix
+            conv, bn = getattr(module, conv_name, None), getattr(module, bn_name, None)
+            if isinstance(conv, torch.nn.Conv2d) and isinstance(bn, torch.nn.BatchNorm2d):
+                setattr(module, conv_name, torch.nn.utils.fusion.fuse_conv_bn_eval(conv, bn))
+                setattr(module, bn_name, torch.nn.Identity())
+        if isinstance(module, torch.nn.Sequential):
+            for i in range(len(module) - 1):
+                if isinstance(module[i], torch.nn.Conv2d) and isinstance(module[i + 1], torch.nn.BatchNorm2d):
+                    module[i] = torch.nn.utils.fusion.fuse_conv_bn_eval(module[i], module[i + 1])
+                    module[i + 1] = torch.nn.Identity()
+    return model
+
+
 def prepare_runner(torch, model, variant, base_input, device):
     dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[variant["precision"]]
     memory_format = torch.channels_last if variant["layout"] == "channels_last" else torch.contiguous_format
-    model = copy.deepcopy(model).to(device=device, dtype=dtype, memory_format=memory_format).eval()
+    model = copy.deepcopy(model).eval()
+    if variant["normalization"] == "fold":
+        model = fold_resnet_batch_norm(torch, model)
+    model = model.to(device=device, dtype=dtype, memory_format=memory_format).eval()
     inputs = base_input.to(device=device, dtype=dtype, memory_format=memory_format).clone(memory_format=memory_format)
     execution = variant["execution"]
     if "compile" in execution:

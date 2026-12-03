@@ -1075,7 +1075,11 @@ TORCH_HOME=/path/to/cache python experiments/imagenet-compression/resnet_latency
   --variant half:fp16:channels_last:compile_graph --output /path/to/new-result.json
 ```
 
-Each `--variant` is `name:precision:layout:execution`. Precisions are `fp32`,
+Each `--variant` is `name:precision:layout:execution[:plain|fold]`. The optional
+`fold` fuses eval-mode ResNet convolution and batch normalization, including
+shortcut projections, in FP32 before converting to the requested precision.
+Folding changes floating-point rounding, so verify accuracy for each checkpoint.
+`plain` is the default. Precisions are `fp32`,
 `fp16`, `bf16`; layouts are `nchw`, `channels_last`; execution is `eager`,
 `compile`, `graph`, or `compile_graph`. Optional `--tf32`, `--cudnn-benchmark`,
 and `--deterministic` apply to all variants and are recorded. Compilation and

@@ -15,7 +15,7 @@ spec.loader.exec_module(bench)
 
 def test_parse_and_balanced_rotation():
     assert bench.parse_variant("baseline:fp32:nchw:eager") == {
-        "name": "baseline", "precision": "fp32", "layout": "nchw", "execution": "eager"}
+        "name": "baseline", "precision": "fp32", "layout": "nchw", "execution": "eager", "normalization": "plain"}
     with pytest.raises(Exception):
         bench.parse_variant("bad:fp32:nchw:unknown")
     names = ["a", "b", "c"]
@@ -117,3 +117,42 @@ def test_stock_reference_backend_restores_candidate_flags_on_exception():
         torch.backends.cudnn.benchmark = original[3]
         torch.backends.cudnn.deterministic = original[4]
         torch.use_deterministic_algorithms(original[5], warn_only=original[6])
+
+
+def test_fold_resnet_conv_bn_preserves_output_and_shortcuts():
+    import copy
+    torch = pytest.importorskip("torch")
+    models = pytest.importorskip("torchvision.models")
+    torch.manual_seed(91)
+    torch.set_num_threads(1)
+    model = models.resnet18(weights=None).eval()
+    # Nontrivial running statistics and affine parameters make this a real fusion check.
+    for module in model.modules():
+        if isinstance(module, torch.nn.BatchNorm2d):
+            module.running_mean.copy_(torch.randn_like(module.running_mean))
+            module.running_var.copy_(torch.rand_like(module.running_var) + 0.5)
+            module.weight.data.copy_(torch.rand_like(module.weight) + 0.5)
+            module.bias.data.copy_(torch.randn_like(module.bias))
+    fused = bench.fold_resnet_batch_norm(torch, copy.deepcopy(model)).to(memory_format=torch.channels_last)
+    assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in fused.modules())
+    assert isinstance(fused.layer2[0].downsample[1], torch.nn.Identity)
+    assert fused.conv1.weight.is_contiguous(memory_format=torch.channels_last)
+    x = torch.randn(1, 3, 64, 64)
+    with torch.inference_mode():
+        torch.testing.assert_close(fused(x), model(x), rtol=1e-4, atol=2e-4)
+    with pytest.raises(ValueError):
+        bench.fold_resnet_batch_norm(torch, model.train())
+
+
+def test_bottleneck_conv_bn_fusion():
+    import copy
+    torch = pytest.importorskip("torch")
+    models = pytest.importorskip("torchvision.models.resnet")
+    torch.set_num_threads(1)
+    shortcut = torch.nn.Sequential(torch.nn.Conv2d(64, 256, 1, bias=False), torch.nn.BatchNorm2d(256))
+    block = models.Bottleneck(64, 64, downsample=shortcut).eval()
+    folded = bench.fold_resnet_batch_norm(torch, copy.deepcopy(block))
+    assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in folded.modules())
+    x = torch.randn(1, 64, 8, 8)
+    with torch.inference_mode():
+        torch.testing.assert_close(folded(x), block(x), rtol=1e-4, atol=1e-5)
