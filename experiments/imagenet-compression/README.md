@@ -1060,3 +1060,51 @@ package to work around the UI. MLflow documents
 [run/model tracking](https://mlflow.org/docs/latest/ml/tracking/) and
 [LoggedModel search and comparison](https://mlflow.org/docs/latest/ml/search/search-models/);
 those pages do not verify this deployment's chart controls.
+
+## Standalone batch-one latency benchmark
+
+`resnet_latency.py` compares inference paths for torchvision ResNet-18 or Wide
+ResNet101-2 without MLflow. It uses pre-existing, hash-checked torchvision cached
+weights; it never downloads them. The default is ImageNet-1K V1; use `--weights
+v2` for Wide ResNet101-2 V2. Set `TORCH_HOME` to the cache root. Example:
+
+```bash
+TORCH_HOME=/path/to/cache python experiments/imagenet-compression/resnet_latency.py \
+  --model resnet18 --device cuda:0 --warmup 30 --repeats 100 --processes 3 \
+  --variant eager:fp32:nchw:eager --variant graph:fp32:channels_last:graph \
+  --variant half:fp16:channels_last:compile_graph --output /path/to/new-result.json
+```
+
+Each `--variant` is `name:precision:layout:execution`. Precisions are `fp32`,
+`fp16`, `bf16`; layouts are `nchw`, `channels_last`; execution is `eager`,
+`compile`, `graph`, or `compile_graph`. Optional `--tf32`, `--cudnn-benchmark`,
+and `--deterministic` apply to all variants and are recorded. Compilation and
+capture are excluded from warm latency. Each fresh worker constructs all variants,
+warms them, then rotates their order on every repetition. Each sample uses a
+separately synchronized wall-clock forward and CUDA-event forward, both in
+milliseconds. The wall timer includes Python dispatch and synchronization; event
+time measures the GPU stream interval, including GPU idle gaps between launches.
+Graph wall and event timing include the device copy from an already prepared request
+tensor to the static capture input and replay. Each graph sample also reports a
+separate `graph_replay_*` timing of replay alone with unchanged static input.
+Graph output remains in the reusable graph output
+buffer, so an application requiring retained outputs must add its own copy. All
+paths exclude image decoding, preprocessing, host-to-device transfers, and model
+loading. Synthetic input is one resident 224×224 image. Raw samples, order,
+per-process summaries, source and input hashes, checkpoint hash, software, device,
+and backend settings are saved. Existing output files are protected. Input and
+checkpoint provenance are required when comparing runs; do not assume a single
+process median generalizes across independent executions or hardware conditions.
+
+Add `--data-dir /path/to/imagenetv2 --manifest /path/to/manifest.json` to evaluate
+the identical verified images using the checkpoint's torchvision transform.
+The stock reference is FP32 with TF32 disabled; candidate precision and execution
+settings remain as requested. All inference is batch one, including evaluation;
+`--eval-batch-size` controls only the loader's CPU batch. JSON contains top-1,
+top-5, agreement, and paired stock/candidate correctness counts. Use the same
+manifest, checkpoint and preprocessing for comparisons; a limited exploration
+set is not a substitute for full validation. Synthetic logit agreement is a
+numerical diagnostic, not an accuracy measurement. `--weights random --device
+cpu` supports offline pipeline checks and must not be used for accuracy claims.
+CUDA availability is required for CUDA timing or graph variants; no CPU fallback
+is made. A failed worker produces no final combined result.
