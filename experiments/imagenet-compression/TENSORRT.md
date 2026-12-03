@@ -51,3 +51,29 @@ report, but does not verify the ONNX/checkpoint relationship. Pass
 `--build-report "$BUILD_REPORT"` to `benchmark` and `evaluate` to check the
 recorded model, plan hash, and, when present, checkpoint hash. Keep the export,
 build, and evaluation reports together to establish provenance.
+
+## Optional explicit INT8 calibration
+
+Install ONNX Runtime as well as the optional packages above. This helper uses V1
+preprocessing, verifies each calibration image against its manifest SHA-256, and
+samples uniformly across the manifest. Use representative calibration images
+disjoint from confirmation and final evaluation data, and keep the source files
+unchanged during calibration. The model supplied to the
+helper must use the same checkpoint as the deployment ONNX export.
+
+```bash
+python experiments/imagenet-compression/quantize_onnx.py \
+  --model "$MODEL" --onnx "$ONNX" --manifest "$CALIBRATION_MANIFEST" \
+  --data-dir "$IMAGE_ROOT" --samples 128 --output "$INT8_ONNX" --report "$CALIBRATION_REPORT"
+python experiments/imagenet-compression/tensorrt_resnet.py build \
+  --model "$MODEL" --weights "$WEIGHTS" --onnx "$INT8_ONNX" \
+  --plan "$INT8_PLAN" --report "$INT8_BUILD_REPORT" --precision int8
+```
+
+The helper writes signed INT8 Q/DQ for Conv and Gemm with symmetric min/max
+activation ranges, per-channel weights, and floating-point biases. TensorRT is
+allowed to use FP16 fallback. Keep the calibration, build, and evaluation reports
+together: hashes identify files but do not prove the checkpoint used to create the
+source ONNX. Calibration choices affect accuracy; measure held-out accuracy and
+inspect the engine's layer precisions. The builder also accepts `--precision fp8`
+for a separately prepared FP8 Q/DQ graph, but this helper generates INT8 only.

@@ -24,7 +24,7 @@ def main():
     parser.add_argument('--build-report', type=Path, help='Optional build report for provenance checks')
     parser.add_argument('--image-root', type=Path)
     parser.add_argument('--manifest', type=Path)
-    parser.add_argument('--precision', choices=['fp16', 'bf16'], default='fp16')
+    parser.add_argument('--precision', choices=['fp16', 'bf16', 'int8', 'fp8'], default='fp16')
     parser.add_argument('--workspace-mib', type=int, default=1024)
     parser.add_argument('--warmup', type=int, default=50)
     parser.add_argument('--repeats', type=int, default=100)
@@ -77,10 +77,30 @@ def main():
         onnx_parser = trt.OnnxParser(network, logger)
         if not onnx_parser.parse_from_file(str(args.onnx)):
             raise RuntimeError('\n'.join(str(onnx_parser.get_error(i)) for i in range(onnx_parser.num_errors)))
+        if args.precision in ('int8', 'fp8'):
+            layers = [network.get_layer(i) for i in range(network.num_layers)]
+            layer_types = {layer.type for layer in layers}
+            if trt.LayerType.QUANTIZE not in layer_types or trt.LayerType.DEQUANTIZE not in layer_types:
+                raise ValueError('INT8/FP8 builds require explicit Q/DQ nodes in the ONNX graph')
+            expected_type = trt.DataType.INT8 if args.precision == 'int8' else trt.DataType.FP8
+            for layer in layers:
+                if layer.type == trt.LayerType.QUANTIZE:
+                    actual_type = layer.get_output(0).dtype
+                elif layer.type == trt.LayerType.DEQUANTIZE:
+                    actual_type = layer.get_input(0).dtype
+                else:
+                    continue
+                if actual_type != expected_type:
+                    raise ValueError(f'{layer.name} uses {actual_type}, expected {expected_type} for {args.precision}')
         config = builder.create_builder_config()
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, args.workspace_mib << 20)
         config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
-        config.set_flag(trt.BuilderFlag.FP16 if args.precision == 'fp16' else trt.BuilderFlag.BF16)
+        if args.precision in ('int8', 'fp8'):
+            # Explicit Q/DQ ONNX specifies quantized regions; allow FP16 fallback.
+            config.set_flag(trt.BuilderFlag.FP16)
+            config.set_flag(trt.BuilderFlag.INT8 if args.precision == 'int8' else trt.BuilderFlag.FP8)
+        else:
+            config.set_flag(trt.BuilderFlag.FP16 if args.precision == 'fp16' else trt.BuilderFlag.BF16)
         start = time.monotonic()
         plan = builder.build_serialized_network(network, config)
         if plan is None:
