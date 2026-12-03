@@ -22,7 +22,9 @@ def test_parse_and_balanced_rotation():
     orders = [bench.rotated_order(names, i) for i in range(3)]
     assert orders == [["a", "b", "c"], ["b", "c", "a"], ["c", "a", "b"]]
     assert bench.rotated_order(names, 0, 1) == orders[1]
-    assert bench.summarize([1, 2, 3, 4, 5]) == {"median_ms": 3, "p25_ms": 2, "p75_ms": 4}
+    assert bench.summarize([1, 2, 3, 4, 5]) == {
+        "median_ms": 3, "p25_ms": 2, "p75_ms": 4, "p95_ms": pytest.approx(4.8)}
+    assert bench.summarize([1, 3])["p95_ms"] == pytest.approx(2.9)
 
 
 def test_invalid_invocations_are_rejected(tmp_path):

@@ -1092,7 +1092,8 @@ buffer, so an application requiring retained outputs must add its own copy. All
 paths exclude image decoding, preprocessing, host-to-device transfers, and model
 loading. Synthetic input is one resident 224×224 image. Raw samples, order,
 per-process summaries, source and input hashes, checkpoint hash, software, device,
-and backend settings are saved. Existing output files are protected. Input and
+and backend settings are saved. Each timing summary includes `median_ms`, `p25_ms`,
+`p75_ms`, and `p95_ms`; percentiles use inclusive linear interpolation. Existing output files are protected. Input and
 checkpoint provenance are required when comparing runs; do not assume a single
 process median generalizes across independent executions or hardware conditions.
 

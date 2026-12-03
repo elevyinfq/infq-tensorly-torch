@@ -36,7 +36,8 @@ def rotated_order(names, iteration, process_index=0):
 
 def summarize(samples):
     q = statistics.quantiles(samples, n=4, method="inclusive")
-    return {"median_ms": statistics.median(samples), "p25_ms": q[0], "p75_ms": q[2]}
+    p95 = statistics.quantiles(samples, n=100, method="inclusive")[94]
+    return {"median_ms": statistics.median(samples), "p25_ms": q[0], "p75_ms": q[2], "p95_ms": p95}
 
 
 def build_parser():
