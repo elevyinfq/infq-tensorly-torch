@@ -5,6 +5,7 @@ is used. See README for measurement boundaries and accuracy interpretation.
 """
 import argparse
 import copy
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
@@ -98,7 +99,8 @@ def provenance(torch, device):
             "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
             "revision": git("rev-parse", "HEAD"), "working_tree_status": git("status", "--porcelain"),
             "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"), "pid": os.getpid(),
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"), "pid": os.getpid(),
             "backend": {"matmul_tf32": torch.backends.cuda.matmul.allow_tf32,
                         "cudnn_tf32": torch.backends.cudnn.allow_tf32,
                         "cudnn_benchmark": torch.backends.cudnn.benchmark,
@@ -175,6 +177,34 @@ def measure_one(torch, runner, device):
     return wall, event_ms
 
 
+@contextmanager
+def stock_reference_backend(torch):
+    """Apply the historical FP32 evaluation settings, then restore candidate flags."""
+    saved = {"precision": torch.get_float32_matmul_precision(),
+             "matmul_tf32": torch.backends.cuda.matmul.allow_tf32,
+             "cudnn_tf32": torch.backends.cudnn.allow_tf32,
+             "benchmark": torch.backends.cudnn.benchmark,
+             "cudnn_deterministic": torch.backends.cudnn.deterministic,
+             "deterministic": torch.are_deterministic_algorithms_enabled(),
+             "warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
+    try:
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True)
+        yield
+    finally:
+        # Precision and matmul TF32 interact; restore precision first, then the flag.
+        torch.set_float32_matmul_precision(saved["precision"])
+        torch.backends.cuda.matmul.allow_tf32 = saved["matmul_tf32"]
+        torch.backends.cudnn.allow_tf32 = saved["cudnn_tf32"]
+        torch.backends.cudnn.benchmark = saved["benchmark"]
+        torch.backends.cudnn.deterministic = saved["cudnn_deterministic"]
+        torch.use_deterministic_algorithms(saved["deterministic"], warn_only=saved["warn_only"])
+
+
 def evaluate_variants(torch, experiment, args, weights, stock, runners, device):
     manifest, raw = experiment.read_manifest(args.data_dir, args.manifest)
     loader = experiment.make_loader(args.data_dir, manifest, weights.transforms(), batch_size=args.eval_batch_size)
@@ -185,13 +215,9 @@ def evaluate_variants(torch, experiment, args, weights, stock, runners, device):
     for images, labels in loader:
         for image, label in zip(images.split(1), labels.split(1)):
             label = label.to(device)
-            # The stock comparator is full FP32, even when the candidates use TF32.
-            old_matmul, old_cudnn = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
-            torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
-            try:
+            # Match run_experiment.configure_runtime for the stock reference.
+            with stock_reference_backend(torch):
                 reference = stock(image.to(device))
-            finally:
-                torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = old_matmul, old_cudnn
             stock_predictions = reference.topk(5, dim=1).indices[:, 0]
             outputs = {"stock": reference}
             for name, runner in runners.items():
@@ -219,10 +245,17 @@ def evaluate_variants(torch, experiment, args, weights, stock, runners, device):
         m["top5_percent"] = 100 * m["top5_correct"] / m["examples"]
         m["prediction_agreement_percent"] = 100 * m["agrees_with_stock"] / m["examples"]
     return {"manifest": str(args.manifest.resolve()), "manifest_sha256": hashlib.sha256(raw).hexdigest(),
-            "dataset_dir": str(args.data_dir.resolve()), "metrics": metrics, "paired_top1": paired}
+            "dataset_dir": str(args.data_dir.resolve()),
+            "stock_backend": {"precision": "highest", "matmul_tf32": False, "cudnn_tf32": False,
+                              "cudnn_benchmark": False, "cudnn_deterministic": True,
+                              "deterministic_algorithms": True,
+                              "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG")},
+            "metrics": metrics, "paired_top1": paired}
 
 
 def worker(args):
+    # Set before the first CUDA operation; preserve an explicit caller value.
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     import torch
     import run_experiment as experiment
     from torchvision import models

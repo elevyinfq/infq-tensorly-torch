@@ -1098,8 +1098,11 @@ process median generalizes across independent executions or hardware conditions.
 
 Add `--data-dir /path/to/imagenetv2 --manifest /path/to/manifest.json` to evaluate
 the identical verified images using the checkpoint's torchvision transform.
-The stock reference is FP32 with TF32 disabled; candidate precision and execution
-settings remain as requested. All inference is batch one, including evaluation;
+The stock accuracy reference is FP32 with TF32 disabled, highest matmul precision,
+cuDNN benchmarking disabled, and deterministic cuDNN and PyTorch algorithms enabled,
+matching the historical runner. `CUBLAS_WORKSPACE_CONFIG` defaults to `:4096:8`
+before CUDA initialization if the caller has not set it. Candidate precision and
+execution settings remain as requested, and are restored after each reference call. All inference is batch one, including evaluation;
 `--eval-batch-size` controls only the loader's CPU batch. JSON contains top-1,
 top-5, agreement, and paired stock/candidate correctness counts. Top-1 uses
 the first index from `torch.topk(5)`, as in the experiment runner, for all of

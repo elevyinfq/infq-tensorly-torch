@@ -84,3 +84,34 @@ def test_accuracy_and_agreement_use_same_top1_for_fp16_ties(tmp_path, monkeypatc
     assert result["metrics"]["candidate"]["agrees_with_stock"] == 0
     assert result["paired_top1"]["candidate"] == {
         "both_correct": 0, "stock_only_correct": 1, "variant_only_correct": 0, "both_incorrect": 0}
+
+
+def test_stock_reference_backend_restores_candidate_flags_on_exception():
+    import torch
+
+    def flags():
+        return (torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32,
+                torch.backends.cudnn.allow_tf32, torch.backends.cudnn.benchmark,
+                torch.backends.cudnn.deterministic, torch.are_deterministic_algorithms_enabled(),
+                torch.is_deterministic_algorithms_warn_only_enabled())
+
+    original = flags()
+    try:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.deterministic = False
+        torch.use_deterministic_algorithms(False, warn_only=True)
+        candidate = flags()
+        with pytest.raises(RuntimeError, match="test failure"):
+            with bench.stock_reference_backend(torch):
+                assert flags() == ("highest", False, False, False, True, True, False)
+                raise RuntimeError("test failure")
+        assert flags() == candidate
+    finally:
+        torch.set_float32_matmul_precision(original[0])
+        torch.backends.cuda.matmul.allow_tf32 = original[1]
+        torch.backends.cudnn.allow_tf32 = original[2]
+        torch.backends.cudnn.benchmark = original[3]
+        torch.backends.cudnn.deterministic = original[4]
+        torch.use_deterministic_algorithms(original[5], warn_only=original[6])
