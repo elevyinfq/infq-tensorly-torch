@@ -32,7 +32,7 @@ def optimize_trl(trl, loader, lr=0.005, n_epoch=200, verbose=False):
     (trl, objective function loss)
     """
     optimizer = torch.optim.Adam(trl.parameters(), lr=lr, weight_decay=1e-7)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=20, cooldown=20, factor=0.5, verbose=verbose)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=20, cooldown=20, factor=0.5)
 
     for epoch in range(n_epoch):
         for i, (sample_batch, label_batch) in enumerate(loader):

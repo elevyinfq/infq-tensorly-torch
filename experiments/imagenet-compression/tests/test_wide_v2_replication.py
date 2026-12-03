@@ -7,7 +7,7 @@ import optuna_controller as controller
 
 ROOT=Path(__file__).parents[1]
 
-def test_v2_study_repeats_v1_layer_and_rank_space():
+def test_v2_study_repeats_v1_layer_and_rank_space(monkeypatch):
     old=yaml.safe_load((ROOT/'configs/studies/wide_resnet101_2_tt_aggressive.yaml').read_text())
     new=yaml.safe_load((ROOT/'configs/studies/wide_resnet101_2_v2_tt_aggressive.yaml').read_text())
     for key in ('enabled_layers','methods','storage_targets','joint_cases','limits','sampler','fitting'):
@@ -23,6 +23,19 @@ def test_v2_study_repeats_v1_layer_and_rank_space():
     old_base,_=runner.load_config(ROOT/'configs/wide_resnet101_2_tt_aggressive_dense.yaml')
     assert runner.selected_weights(old_base).transforms().resize_size==[256]
     assert old_base['data']==base['data']
+
+    # Historical configuration paths refer to the checkout used for the study.
+    # Resolve the expected exploration manifest there while loading YAML here.
+    exploration = "data/processed/imagenetv2/exploration.json"
+    configured_experiment = Path(base["data"]["raw_dir"]).parents[2]
+    experiment_path = runner.experiment_path
+
+    def study_path(value):
+        if value == exploration:
+            return configured_experiment / exploration
+        return experiment_path(value)
+
+    monkeypatch.setattr(runner, "experiment_path", study_path)
     controller.load_study(ROOT/'configs/studies/wide_resnet101_2_v2_tt_aggressive.yaml')
 
 @pytest.mark.parametrize('identifier',['Wide_ResNet101_2_Weights.DEFAULT','ResNet50_Weights.IMAGENET1K_V2','ResNet18_Weights.IMAGENET1K_V1'])
