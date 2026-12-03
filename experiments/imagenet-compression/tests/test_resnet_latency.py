@@ -58,3 +58,29 @@ def test_fresh_process_cpu_execution(tmp_path):
     before = output.read_bytes()
     assert subprocess.run(command, capture_output=True, timeout=30).returncode != 0
     assert output.read_bytes() == before
+
+
+def test_accuracy_and_agreement_use_same_top1_for_fp16_ties(tmp_path, monkeypatch):
+    import torch
+    import run_experiment as experiment
+    from types import SimpleNamespace
+
+    # On CPU topk selects class 1 for this tie while argmax selects class 0.
+    tied = torch.tensor([[1, 1, 0, 0, 0, 0]], dtype=torch.float16)
+    if tied.argmax(1).item() == tied.topk(5, dim=1).indices[0, 0].item():
+        pytest.skip("this CPU backend resolves the test tie identically")
+    reference = torch.tensor([[2, 1, 0, 0, 0, 0]], dtype=torch.float32)
+    monkeypatch.setattr(experiment, "read_manifest", lambda *_: ({}, b"manifest"))
+    monkeypatch.setattr(experiment, "make_loader", lambda *_args, **_kwargs: [
+        (torch.zeros((1, 3, 2, 2)), torch.tensor([0]))])
+    args = SimpleNamespace(data_dir=tmp_path, manifest=tmp_path / "manifest.json", eval_batch_size=1)
+    weights = SimpleNamespace(transforms=lambda: None)
+    runner = {"model": lambda _: tied, "graph": None, "dtype": torch.float16,
+              "memory_format": torch.contiguous_format}
+    result = bench.evaluate_variants(torch, experiment, args, weights, lambda _: reference,
+                                     {"candidate": runner}, torch.device("cpu"))
+    assert result["metrics"]["stock"]["top1_correct"] == 1
+    assert result["metrics"]["candidate"]["top1_correct"] == 0
+    assert result["metrics"]["candidate"]["agrees_with_stock"] == 0
+    assert result["paired_top1"]["candidate"] == {
+        "both_correct": 0, "stock_only_correct": 1, "variant_only_correct": 0, "both_incorrect": 0}

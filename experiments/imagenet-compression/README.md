@@ -1101,7 +1101,10 @@ the identical verified images using the checkpoint's torchvision transform.
 The stock reference is FP32 with TF32 disabled; candidate precision and execution
 settings remain as requested. All inference is batch one, including evaluation;
 `--eval-batch-size` controls only the loader's CPU batch. JSON contains top-1,
-top-5, agreement, and paired stock/candidate correctness counts. Use the same
+top-5, agreement, and paired stock/candidate correctness counts. Top-1 uses
+the first index from `torch.topk(5)`, as in the experiment runner, for all of
+these metrics; ties may resolve differently across devices or PyTorch versions.
+Use the same
 manifest, checkpoint and preprocessing for comparisons; a limited exploration
 set is not a substitute for full validation. Synthetic logit agreement is a
 numerical diagnostic, not an accuracy measurement. `--weights random --device

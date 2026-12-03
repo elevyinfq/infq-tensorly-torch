@@ -192,7 +192,7 @@ def evaluate_variants(torch, experiment, args, weights, stock, runners, device):
                 reference = stock(image.to(device))
             finally:
                 torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = old_matmul, old_cudnn
-            stock_predictions = reference.argmax(1)
+            stock_predictions = reference.topk(5, dim=1).indices[:, 0]
             outputs = {"stock": reference}
             for name, runner in runners.items():
                 x = image.to(device=device, dtype=runner["dtype"], memory_format=runner["memory_format"])
@@ -208,7 +208,7 @@ def evaluate_variants(torch, experiment, args, weights, stock, runners, device):
                 m["top1_correct"] += one
                 m["top5_correct"] += five
                 m["examples"] += count
-                m["agrees_with_stock"] += int((logits.argmax(1) == stock_predictions).sum())
+                m["agrees_with_stock"] += int((logits.topk(5, dim=1).indices[:, 0] == stock_predictions).sum())
                 if name != "stock":
                     key = ("both_correct" if one and stock_correct else
                            "stock_only_correct" if stock_correct else
@@ -287,12 +287,13 @@ def worker(args):
             torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = old_matmul, old_cudnn
         agreement = {}
         for name, runner in runners.items():
-            output = runner["forward"]().float()
-            difference = (output - reference).abs()
+            output = runner["forward"]()
+            difference = (output.float() - reference).abs()
             agreement[name] = {"finite": bool(torch.isfinite(output).all().item()),
                                "max_abs_error": float(difference.max().item()),
                                "mean_abs_error": float(difference.mean().item()),
-                               "top1_matches": bool((output.argmax(1) == reference.argmax(1)).all().item())}
+                               "top1_matches": bool((output.topk(5, dim=1).indices[:, 0] ==
+                                                     reference.topk(5, dim=1).indices[:, 0]).all().item())}
         accuracy = evaluate_variants(torch, experiment, args, weights, stock, runners, device) if args.manifest else None
     return {"process_index": args.worker_index, "started_utc": args.started_utc,
             "completed_utc": datetime.now(timezone.utc).isoformat(), "environment": provenance(torch, device),
