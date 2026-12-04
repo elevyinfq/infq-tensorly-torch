@@ -321,13 +321,96 @@ def test_expanded_no_hardware_and_post_transfer_failure():
         assert native.jpeg_expanded_run_into(decoder, 0, buffer, len(data), target.data_ptr()) == 0
         expected = target.clone()
         torch.cuda.synchronize()
-        for injection, expected_status in ((1, -2), (2, -1)):
-            native.jpeg_expanded_test_set_decode_injection(injection)
-            assert native.jpeg_expanded_run_into(decoder, 0, buffer, len(data), target.data_ptr()) == expected_status
-            native.jpeg_expanded_test_set_decode_injection(0)
-            assert native.jpeg_expanded_run_into(decoder, 0, buffer, len(data), target.data_ptr()) == 0
-            assert torch.equal(target, expected)
+        native.jpeg_expanded_test_set_decode_injection(1)
+        assert native.jpeg_expanded_run_into(decoder, 0, buffer, len(data), target.data_ptr()) == -2
+        native.jpeg_expanded_test_set_decode_injection(0)
+        assert native.jpeg_expanded_run_into(decoder, 0, buffer, len(data), target.data_ptr()) == 0
+        assert torch.equal(target, expected)
+        native.jpeg_expanded_test_set_decode_injection(2)
+        assert native.jpeg_expanded_run_into(decoder, 0, buffer, len(data), target.data_ptr()) == -1
+        native.jpeg_expanded_test_set_decode_injection(0)
+        assert native.jpeg_expanded_supported(decoder, 0, buffer, len(data)) == -1
+        assert native.jpeg_expanded_run_into(decoder, 0, buffer, len(data), target.data_ptr()) == -1
     finally:
         native.jpeg_expanded_test_set_decode_injection(0)
         assert native.jpeg_expanded_destroy(decoder) == 0
     assert native.jpeg_expanded_test_live_resources() == 0
+
+
+@pytest.mark.parametrize('expanded', [False, True])
+@pytest.mark.parametrize('poison_fault', [3, 4, 5, 6])
+def test_post_transfer_fatal_drain_and_poisoned_reuse(expanded, poison_fault):
+    import ctypes
+    import os
+
+    name = 'ROUTED_JPEG_TEST_LIBRARY' if expanded else 'ROUTED_JPEG_CONSERVATIVE_TEST_LIBRARY'
+    library = os.environ.get(name)
+    if not library:
+        pytest.skip(f'Set {name} to the test-hook CUDA library on a leased GPU')
+    torch = pytest.importorskip('torch')
+    native = ctypes.CDLL(library)
+    prefix = 'jpeg_expanded_' if expanded else 'jpeg_'
+    create = getattr(native, prefix + 'create')
+    if expanded:
+        create.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    create.restype = ctypes.c_void_p
+    destroy = getattr(native, prefix + 'destroy')
+    destroy.argtypes = [ctypes.c_void_p]
+    destroy.restype = ctypes.c_int if expanded else None
+    support = getattr(native, prefix + 'supported')
+    run = getattr(native, prefix + 'run_into')
+    support.argtypes = ([ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t] if expanded
+                        else [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t])
+    run.argtypes = ([ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p] if expanded
+                    else [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p])
+    support.restype = run.restype = ctypes.c_int
+    inject = getattr(native, prefix + 'test_set_decode_injection')
+    inject.argtypes = [ctypes.c_int]
+    drains = getattr(native, prefix + 'test_drain_calls')
+    drains.restype = ctypes.c_int
+    get_error = getattr(native, prefix + 'error')
+    get_error.restype = ctypes.c_char_p
+    status = ctypes.c_int()
+    handle = create(ctypes.byref(status)) if expanded else create()
+    assert handle and (not expanded or status.value == 0)
+    encoded = BytesIO()
+    Image.new('RGB', (320, 243), (28, 109, 230)).save(encoded, format='JPEG', subsampling=0)
+    data = encoded.getvalue()
+    buffer = ctypes.create_string_buffer(data)
+    target = torch.empty((224, 224, 3), dtype=torch.uint8, device='cuda')
+    def probe():
+        return support(handle, 0, buffer, len(data)) if expanded else support(handle, buffer, len(data))
+    def decode():
+        return (run(handle, 0, buffer, len(data), target.data_ptr()) if expanded
+                else run(handle, buffer, len(data), target.data_ptr()))
+    try:
+        if probe() != 1:
+            pytest.skip('The worker has no support for the baseline test JPEG')
+        assert decode() == 0
+        expected = target.clone()
+        torch.cuda.synchronize()
+        inject(1)
+        assert decode() == -2 and drains() == 1
+        inject(0)
+        assert decode() == 0 and torch.equal(target, expected)
+        inject(poison_fault)
+        assert decode() == -1 and drains() == 1
+        if poison_fault in (3, 4):
+            assert b'injected fatal after transfer' in get_error()
+            assert (b'drain failed' in get_error()) == (poison_fault == 4)
+        elif poison_fault == 5:
+            assert b'injected completion wait failure' in get_error()
+        else:
+            assert b'injected generic after transfer' in get_error()
+        inject(0)
+        assert probe() == -1 and b'poisoned' in get_error()
+        assert decode() == -1 and b'poisoned' in get_error()
+        if expanded:
+            # Both decoder states share scratch, so a failed drain poisons the entire pair.
+            assert support(handle, 2, buffer, len(data)) == -1 and b'poisoned' in get_error()
+    finally:
+        inject(0)
+        if expanded:
+            assert destroy(handle) == 0
+        else:
+            destroy(handle)  # The conservative ABI is void and cannot report teardown synchronization.

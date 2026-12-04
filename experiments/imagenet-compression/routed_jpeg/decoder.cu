@@ -13,6 +13,10 @@ constexpr int max_dimension = 2048;
 constexpr int channels = 3;
 constexpr int threads = 256;
 thread_local std::string error;
+#ifdef JPEG_ENABLE_TEST_HOOKS
+thread_local int decode_injection = 0;
+thread_local int drain_calls = 0;
+#endif
 
 struct DecodeError : std::runtime_error {
     DecodeError(nvjpegStatus_t code, const char* operation)
@@ -24,8 +28,24 @@ bool unsupported(nvjpegStatus_t status) {
     return status == NVJPEG_STATUS_JPEG_NOT_SUPPORTED || status == NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED;
 }
 
+struct CudaError : std::runtime_error {
+    CudaError(cudaError_t code, const char* operation)
+        : std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(code)), status(code) {}
+    cudaError_t status;
+};
 void check(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess) throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+    if (status != cudaSuccess) throw CudaError(status, operation);
+}
+
+cudaError_t drain(cudaStream_t stream) {
+#ifdef JPEG_ENABLE_TEST_HOOKS
+    ++drain_calls;
+#endif
+    auto status = stream ? cudaStreamSynchronize(stream) : cudaSuccess;
+#ifdef JPEG_ENABLE_TEST_HOOKS
+    if (status == cudaSuccess && decode_injection == 4) return cudaErrorUnknown;
+#endif
+    return status;
 }
 
 void check(nvjpegStatus_t status, const char* operation) {
@@ -142,6 +162,11 @@ public:
         check(nvjpegJpegStreamParse(handle, data, size, 0, 0, jpeg_stream), "parse JPEG bitstream");
         check(nvjpegDecodeJpegHost(handle, decoder, state, params, jpeg_stream), "prepare JPEG on host");
         check(nvjpegDecodeJpegTransferToDevice(handle, decoder, state, jpeg_stream, stream), "transfer JPEG to device");
+#ifdef JPEG_ENABLE_TEST_HOOKS
+        if (decode_injection == 1) throw DecodeError(NVJPEG_STATUS_JPEG_NOT_SUPPORTED, "injected unsupported after transfer");
+        if (decode_injection == 3 || decode_injection == 4) throw DecodeError(NVJPEG_STATUS_EXECUTION_FAILED, "injected fatal after transfer");
+        if (decode_injection == 6) throw std::runtime_error("injected generic after transfer");
+#endif
         check(nvjpegDecodeJpegDevice(handle, decoder, state, &destination, stream), "decode JPEG on device");
         int pixels = crop * height * channels;
         horizontal<<<(pixels + threads - 1) / threads, threads, 0, stream>>>(
@@ -151,10 +176,17 @@ public:
         vertical<<<(pixels + threads - 1) / threads, threads, 0, stream>>>(
             tmp, target, height, resized_height, rounded_half(resized_height - crop));
         check(cudaGetLastError(), "resize JPEG columns");
+#ifdef JPEG_ENABLE_TEST_HOOKS
+        if (decode_injection == 5) {
+            check(cudaStreamSynchronize(stream), "test actual stream completion");
+            throw CudaError(cudaErrorUnknown, "injected completion wait failure");
+        }
+#endif
         check(cudaStreamSynchronize(stream), "complete JPEG decode and crop");
     }
 
     cudaStream_t stream{};
+    bool poisoned = false;
 
 private:
     nvjpegHandle_t handle{};
@@ -183,23 +215,47 @@ void jpeg_destroy(void* handle) { delete static_cast<Decoder*>(handle); }
 
 int jpeg_supported(void* handle, const unsigned char* data, std::size_t size) {
     auto* decoder = static_cast<Decoder*>(handle);
+    if (!decoder || decoder->poisoned) { error = "Missing or poisoned decoder"; return -1; }
     try { return decoder->supports(data, size); }
     catch (const std::exception& failure) { error = failure.what(); return -1; }
 }
 
 int jpeg_run_into(void* handle, const unsigned char* data, std::size_t size, unsigned char* target) {
     auto* decoder = static_cast<Decoder*>(handle);
+    if (!decoder || decoder->poisoned) { error = "Missing or poisoned decoder"; return -1; }
     try {
         decoder->decode(data, size, target);
         return 0;
     } catch (const DecodeError& failure) {
         error = failure.what();
-        if (unsupported(failure.status)) {
-            auto status = cudaStreamSynchronize(decoder->stream);
-            if (status == cudaSuccess) return -2;
-            error = cudaGetErrorString(status);
+        auto status = drain(decoder->stream);
+        if (status != cudaSuccess) {
+            decoder->poisoned = true;
+            error += std::string("; decoder drain failed: ") + cudaGetErrorString(status);
+            return -1;
+        }
+        if (unsupported(failure.status)) return -2;
+        decoder->poisoned = true;  // A fatal nvJPEG error may leave decoder state unusable.
+        return -1;
+    } catch (const CudaError& failure) {
+        error = failure.what();
+        decoder->poisoned = true;  // A CUDA failure, including the completion wait, forbids reuse.
+        auto status = drain(decoder->stream);
+        if (status != cudaSuccess) error += std::string("; decoder drain failed: ") + cudaGetErrorString(status);
+        return -1;
+    } catch (const std::exception& failure) {
+        error = failure.what();
+        decoder->poisoned = true;  // Do not reuse decoder state after an unexpected failure.
+        auto status = drain(decoder->stream);
+        if (status != cudaSuccess) {
+            decoder->poisoned = true;
+            error += std::string("; decoder drain failed: ") + cudaGetErrorString(status);
         }
         return -1;
-    } catch (const std::exception& failure) { error = failure.what(); return -1; }
+    }
 }
+#ifdef JPEG_ENABLE_TEST_HOOKS
+void jpeg_test_set_decode_injection(int value) { decode_injection = value; drain_calls = 0; }
+int jpeg_test_drain_calls() { return drain_calls; }
+#endif
 }
