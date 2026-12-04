@@ -77,3 +77,63 @@ together: hashes identify files but do not prove the checkpoint used to create t
 source ONNX. Calibration choices affect accuracy; measure held-out accuracy and
 inspect the engine's layer precisions. The builder also accepts `--precision fp8`
 for a separately prepared FP8 Q/DQ graph, but this helper generates INT8 only.
+
+## Native request benchmark
+
+The standalone C++ runner loads a local TensorRT plan with static, device-resident
+linear FP32 `input` and `output` tensors of shapes `[1, 3, 224, 224]` and
+`[1, 1000]`. Build a compatible plan using the commands above. This tool builds
+independently from the Python package on Linux. Supply a C++17 host compiler
+and TensorRT and CUDA headers that match the linked libraries.
+
+```bash
+export TRT_INCLUDE=/path/to/tensorrt/include
+export TRT_LIBRARY=/path/to/tensorrt/lib/libnvinfer.so.10
+export CUDA_INCLUDE=/path/to/cuda/include
+export CUDA_RUNTIME=/path/to/cuda/lib64/libcudart.so.12
+
+NATIVE_SOURCE=experiments/imagenet-compression/native_tensorrt
+NATIVE_BUILD="$PWD/build/native-tensorrt"
+bash "$NATIVE_SOURCE/build.sh" "$NATIVE_BUILD"
+sha256sum "$PLAN"
+CUDA_VISIBLE_DEVICES="$GPU" "$NATIVE_BUILD/native-trt" "$PLAN" > "$NATIVE_REPORT"
+```
+
+`CXX` selects the compiler and defaults to `g++`. If the CUDA runtime and
+compiler headers are installed separately, set `CUDA_COMPILER_INCLUDE` to
+the directory containing `crt/host_defines.h`. The build uses the local SDK
+library directories at runtime. Set `GPU` to a CUDA-visible GPU identifier
+for the run. Record the GPU, driver, plan hash and the TensorRT and CUDA
+versions with the result.
+
+After warm-up, the standalone reports 600 synchronized wall-time samples per
+mode in microseconds.
+
+| Mode | Request |
+|---|---|
+| `direct` | Replay the graph using its prefilled input |
+| `outside_copy` | Submit a device copy followed by graph replay |
+| `captured_copy` | Replay one of two graphs with fixed copy source addresses |
+| `update_copy_pointer` | Update the copy source address and replay one graph |
+
+The runner checks all modes against uncaptured TensorRT on two distinct inputs
+by comparing the FP32 logit bytes. During timing, copied modes alternate source
+addresses containing identical values. Each sample includes submission and
+stream synchronization. Preprocessing, producer writes, and host transfer of
+logits are outside the measurement. The output buffer is reused on the next
+request. Set `NATIVE_TRT_WAIT_POLICY` to `auto`, `spin` or `blocking` in fresh
+processes to compare CUDA completion policies.
+
+The optional Python host comparison reuses the native graphs through
+`ctypes`. It checks logit bytes on both validation inputs before measuring
+C++ timing, one Python-to-C++ call, and Python CUDA API calls. To also time
+the PyTorch CUDA graph wrapper, add `--compare-torch` using the optional
+PyTorch/TensorRT environment described above.
+
+```bash
+CUDA_VISIBLE_DEVICES="$GPU" python "$NATIVE_SOURCE/compare_hosts.py" "$PLAN" "$HOST_REPORT" \
+  --native-library "$NATIVE_BUILD/libnative-trt.so" --cuda-runtime "$CUDA_RUNTIME"
+```
+
+Use a new `HOST_REPORT` path. The report records plan provenance, raw timings,
+p50 and p95, and paired deltas with the C++ timer on the same request mode.
