@@ -138,6 +138,59 @@ CUDA_VISIBLE_DEVICES="$GPU" python "$NATIVE_SOURCE/compare_hosts.py" "$PLAN" "$H
 Use a new `HOST_REPORT` path. The report records plan provenance, raw timings,
 p50 and p95, and paired deltas with the C++ timer on the same request mode.
 
+## Optional routed JPEG benchmark
+
+`routed_jpeg/bench.py` compares a PIL/native CPU preprocessing baseline
+with a conservative nvJPEG route on the same static TensorRT plan. Use
+linear device FP32 tensors named `input` and `output` with shapes
+`[1, 3, 224, 224]` and `[1, 1000]`. Supply a local plan and a JSON manifest
+with an `examples` array.
+Each row contains `path` relative to the image root and its `sha256` digest.
+The benchmark preloads and verifies the JPEG bytes before timing.
+
+Use the optional PyTorch, torchvision and TensorRT environment above, plus
+NumPy and Pillow. Build the two native libraries on Linux with a C++17 host
+compiler, CUDA toolkit and matching nvJPEG development library. Choose the
+CUDA architecture of the benchmark GPU. Hardware support is queried at
+runtime. [NVIDIA nvJPEG documentation](https://docs.nvidia.com/cuda/archive/12.8.1/nvjpeg/index.html)
+
+```bash
+export NVCC=/path/to/cuda/bin/nvcc
+export CUDA_ARCH=sm_120
+export NVJPEG_INCLUDE=/path/to/cuda/include
+export NVJPEG_LIBRARY=/path/to/cuda/lib64/libnvjpeg.so
+export CUDA_RUNTIME=/path/to/cuda/lib64/libcudart.so.12
+
+JPEG_SOURCE=experiments/imagenet-compression/routed_jpeg
+JPEG_BUILD="$PWD/build/routed-jpeg"
+bash "$JPEG_SOURCE/build.sh" "$JPEG_BUILD"
+CUDA_VISIBLE_DEVICES="$GPU" python "$JPEG_SOURCE/bench.py" \
+  --plan "$PLAN" --manifest "$MANIFEST" --image-root "$IMAGE_ROOT" \
+  --build-dir "$JPEG_BUILD" --report "$JPEG_REPORT" --check-agreement
+```
+
+The hardware route requires RGB 4:4:4 JPEG, EXIF orientation 1, no ICC
+profile, both dimensions at most 2048, and a positive hardware support
+probe. Ineligible and explicitly unsupported JPEGs use the PIL/native CPU
+path. Unexpected decode errors surface. Both the CPU baseline and fallback
+preserve stored orientation, including for EXIF-tagged inputs, and follow
+torchvision's V1 short-edge resize, center crop, and normalization.
+
+The timed endpoint is a serial request from preloaded JPEG bytes to
+synchronized pinned host logits. It includes header and routing checks on
+the selected path, decode, crop, normalization, transfers, TensorRT graph
+replay, and completion. File I/O, byte preloading and staging, graph setup,
+and output consumers are outside timing. The JSON report contains the raw
+paired samples, route counts, medians and nearest-rank p95 by arm and route.
+For `n` values, p95 uses the sorted sample at zero-based index
+`ceil(0.95 × n) − 1`.
+
+`--check-agreement` runs an untimed V1 and logit comparison on the supplied
+images. Hardware JPEG decode and resizing can change pixels, logits, and
+top-k decisions. The agreement and serial latency report applies to the
+supplied inputs and hardware. Held-out accuracy, service throughput, and
+production input distributions require separate measurements.
+
 ## Optional Q/DQ–ReLU graph rewrite
 
 `commute_qdq_relu.py` is a separate opt-in postprocessing step. It does not change
