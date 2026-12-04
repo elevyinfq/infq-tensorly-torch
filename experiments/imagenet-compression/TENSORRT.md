@@ -137,3 +137,35 @@ CUDA_VISIBLE_DEVICES="$GPU" python "$NATIVE_SOURCE/compare_hosts.py" "$PLAN" "$H
 
 Use a new `HOST_REPORT` path. The report records plan provenance, raw timings,
 p50 and p95, and paired deltas with the C++ timer on the same request mode.
+
+## Optional Q/DQ–ReLU graph rewrite
+
+`commute_qdq_relu.py` is a separate opt-in postprocessing step. It does not change
+`quantize_onnx.py` or its output by default, and never overwrites its input or an
+existing output. The tool recognizes a single-use Q → DQ → ReLU → Q chain when
+the first Q and DQ share a positive scalar FP32 scale and scalar signed INT8
+zero point 0, and moves the ReLU immediately before the first Q. For finite
+activations, ReLU commutes with that symmetric Q/DQ; all weights and quantization
+parameters remain unchanged. Only opset 17 models without nested graphs or local functions are accepted,
+and affected activations must infer as FP32. Numeric equality does not promise
+bitwise equality (including signed zero). Unsafe or unsupported chains are skipped. Both
+original and rewritten graphs are checked by ONNX, and a JSON report records
+input/output SHA256 and the transformed node names. Passing expected digests and
+an expected count makes reproduction fail closed if the graph is different. The
+input must be a self-contained ONNX file; external tensor data is rejected so
+the recorded input digest covers the complete model.
+
+```bash
+python experiments/imagenet-compression/commute_qdq_relu.py \
+  --onnx "$INT8_ONNX" --output "$REWRITTEN_ONNX" --report "$REWRITE_REPORT"
+python experiments/imagenet-compression/tensorrt_resnet.py build \
+  --model "$MODEL" --weights "$WEIGHTS" --onnx "$REWRITTEN_ONNX" \
+  --plan "$REWRITTEN_PLAN" --report "$REWRITTEN_BUILD_REPORT" --precision int8
+```
+
+The ONNX algebra does **not** imply identical TensorRT logits: precision,
+fusions and tactics can change when an engine is built. Evaluate the resulting
+plan independently against both the original INT8 plan and matching stock model,
+and benchmark the same input-copy and request boundary. A graph digest alone
+does not identify a built plan; tactics and timings may change across rebuilds,
+versions and hardware. This is not a change to the default released engine.
