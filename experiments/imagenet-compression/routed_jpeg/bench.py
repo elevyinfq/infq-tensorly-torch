@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from contextlib import contextmanager
-from ctypes import CDLL, c_char_p, c_int, c_size_t, c_void_p, create_string_buffer
+from ctypes import CDLL, POINTER, byref, c_char_p, c_int, c_size_t, c_void_p, create_string_buffer
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -20,7 +20,7 @@ INPUT_SHAPE = (1, 3, CROP, CROP)
 OUTPUT_SHAPE = (1, 1000)
 
 
-def fallback_reason(image):
+def fallback_reason(image, policy='conservative'):
     from PIL import JpegImagePlugin
 
     if image.format != 'JPEG':
@@ -34,9 +34,13 @@ def fallback_reason(image):
         return 'colorspace'
     if image.info.get('icc_profile'):
         return 'icc_profile'
-    if JpegImagePlugin.get_sampling(image) != 0:
+    if policy not in ('conservative', 'expanded'):
+        raise ValueError('Unknown JPEG policy')
+    sampling = JpegImagePlugin.get_sampling(image)
+    if sampling != 0 and (policy == 'conservative' or sampling not in (1, 2)
+                          or image.info.get('progressive') or image.info.get('progression')):
         return 'subsampling'
-    if max(image.size) > MAX_HARDWARE_DIMENSION:
+    if max(image.size) > (MAX_HARDWARE_DIMENSION if policy == 'conservative' else 4096):
         return 'size'
     return None
 
@@ -75,6 +79,8 @@ def bind(library, name, result, *args):
 
 
 class Decoder:
+    policy = 'conservative'
+
     def __init__(self, library):
         native = CDLL(str(library.resolve(strict=True)))
         self.error = bind(native, 'jpeg_error', c_char_p)
@@ -108,9 +114,67 @@ class Decoder:
         return True
 
 
+class ExpandedDecoder:
+    policy = 'expanded'
+
+    def __init__(self, library):
+        native = CDLL(str(library.resolve(strict=True)))
+        self.error = bind(native, 'jpeg_expanded_error', c_char_p)
+        self.create = bind(native, 'jpeg_expanded_create', c_void_p, POINTER(c_int))
+        self.destroy = bind(native, 'jpeg_expanded_destroy', c_int, c_void_p)
+        self.probe = bind(native, 'jpeg_expanded_supported', c_int, c_void_p, c_int, c_void_p, c_size_t)
+        self.run = bind(native, 'jpeg_expanded_run_into', c_int, c_void_p, c_int, c_void_p, c_size_t, c_void_p)
+        self.handle = None
+        self.allocation_failed = False
+
+    @contextmanager
+    def open(self):
+        status = c_int()
+        self.handle = self.create(byref(status))
+        self.allocation_failed = not self.handle and status.value == 1
+        if not self.handle and not self.allocation_failed:
+            raise RuntimeError(self.error().decode())
+        try:
+            yield self
+        finally:
+            if self.handle:
+                result = self.destroy(self.handle)
+                self.handle = None
+                if result < 0:
+                    raise RuntimeError(self.error().decode())
+
+    def for_sampling(self, sampling):
+        return ExpandedRoute(self, sampling)
+
+
+class ExpandedRoute:
+    def __init__(self, owner, sampling):
+        self.owner, self.sampling = owner, sampling
+
+    def supports(self, buffer, size):
+        result = self.owner.probe(self.owner.handle, self.sampling, buffer, size)
+        if result < 0:
+            raise RuntimeError(self.owner.error().decode())
+        return bool(result)
+
+    def decode(self, buffer, size, target):
+        result = self.owner.run(self.owner.handle, self.sampling, buffer, size, target)
+        if result == -2:
+            return False
+        if result < 0:
+            raise RuntimeError(self.owner.error().decode())
+        return True
+
+
 def routed(image, buffer, size, decoder, target, prepare_cpu):
-    reason = fallback_reason(image)
+    policy = getattr(decoder, 'policy', 'conservative')
+    reason = fallback_reason(image, policy)
+    if reason is None and getattr(decoder, 'allocation_failed', False):
+        reason = 'allocation_failure'
     if reason is None:
+        if policy == 'expanded':
+            from PIL import JpegImagePlugin
+            decoder = decoder.for_sampling(JpegImagePlugin.get_sampling(image))
         if not decoder.supports(buffer, size):
             reason = 'unsupported'
         elif not decoder.decode(buffer, size, target):
@@ -258,6 +322,8 @@ def main():
     for name in ('plan', 'manifest', 'image-root', 'build-dir', 'report'):
         parser.add_argument(f'--{name}', type=Path, required=True)
     parser.add_argument('--warmup', type=int, default=25)
+    parser.add_argument('--jpeg-policy', choices=('conservative', 'expanded'), default='conservative',
+                        help='expanded opts into 4096 shared scratch and interpolated subsampled decode')
     parser.add_argument('--check-agreement', action='store_true', help='run an untimed V1 and logit agreement pass')
     args = parser.parse_args()
     if args.warmup < 0:
@@ -282,7 +348,8 @@ def main():
     plan = args.plan.read_bytes()
     manifest = args.manifest.read_bytes()
     images = load_images(manifest, args.image_root)
-    decoder = Decoder(args.build_dir / 'libjpeg_decode.so')
+    decoder = (Decoder(args.build_dir / 'libjpeg_decode.so') if args.jpeg_policy == 'conservative'
+               else ExpandedDecoder(args.build_dir / 'libjpeg_expanded_decode.so'))
     with decoder.open(), torch.inference_mode():
         inference = Inference(torch, trt, plan, args.build_dir / 'libjpeg_normalize.so')
         report = benchmark(inference, decoder, images, args.warmup)
@@ -290,7 +357,7 @@ def main():
             report['agreement'] = agreement(inference, decoder, images)
     report.update(gpu=torch.cuda.get_device_name(), torch=torch.__version__, cuda=torch.version.cuda,
                   tensorrt=trt.__version__, pillow=pillow_version, plan_sha256=sha256(plan).hexdigest(),
-                  manifest_sha256=sha256(manifest).hexdigest(), policy='conservative')
+                  manifest_sha256=sha256(manifest).hexdigest(), policy=args.jpeg_policy)
     with args.report.open('x') as output:
         json.dump(report, output, indent=2)
         output.write('\n')

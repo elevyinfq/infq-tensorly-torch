@@ -222,3 +222,28 @@ plan independently against both the original INT8 plan and matching stock model,
 and benchmark the same input-copy and request boundary. A graph digest alone
 does not identify a built plan; tactics and timings may change across rebuilds,
 versions and hardware. This is not a change to the default released engine.
+
+### Experimental expanded JPEG policy
+
+The routed JPEG benchmark defaults to `--jpeg-policy conservative`. The optional
+Build the separate decoder explicitly with `JPEG_BUILD_EXPANDED=1` when running
+`routed_jpeg/build.sh`. `--jpeg-policy expanded` selects that library with a hard 4096-pixel
+limit and hardware interpolation for supported baseline RGB 4:2:0 and 4:2:2
+JPEGs; 4:4:4 uses the default hardware decoder. It retains the orientation-1,
+no-ICC, JPEG support-probe and V1 non-transposing CPU fallback rules. Expanded
+preprocessing can change pixels and predictions, so evaluate it on representative
+data before choosing it. This option is an experiment, not a guarantee of
+accuracy or a replacement for format-specific validation.
+
+Each expanded instance allocates one shared 4096×4096×3 byte RGB buffer and one
+4096×224×3 byte intermediate, totaling 53,084,160 explicit device bytes, in
+addition to engine, graph I/O, decoder state and opaque CUDA/nvJPEG workspace.
+The two decoder streams synchronize before returning; the owning instance must
+remain alive through each request and must not be used concurrently or
+reentrantly. It releases both decoders before freeing shared scratch. A CUDA
+allocation failure during creation selects the existing CPU path for the
+instance; unsupported JPEGs fall back per request. Other initialization errors
+and failed stream synchronization are reported rather than silently treated as
+safe fallback. Memory demand and cold initialization are excluded from the
+warm request timings. Report p95 uses nearest-rank `ceil(0.95*n) - 1` in the
+sorted samples; raw samples are also retained.

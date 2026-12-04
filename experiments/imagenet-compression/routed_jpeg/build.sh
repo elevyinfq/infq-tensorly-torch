@@ -15,5 +15,11 @@ mkdir -p -- "$build_dir"
     -I "$NVJPEG_INCLUDE" "$source_dir/decoder.cu" -L "$nvjpeg_lib" "-l:$(basename "$NVJPEG_LIBRARY")" \
     -L "$runtime_lib" "-l:$(basename "$CUDA_RUNTIME")" \
     -Xlinker "-rpath=$nvjpeg_lib" -Xlinker "-rpath=$runtime_lib" -o "$build_dir/libjpeg_decode.so"
+if [[ ${JPEG_BUILD_EXPANDED:-0} == 1 ]]; then
+"${NVCC:-nvcc}" -std=c++17 -O3 -arch="$CUDA_ARCH" -shared -Xcompiler=-fPIC --cudart=none \
+    -I "$NVJPEG_INCLUDE" "$source_dir/expanded_decoder.cu" -L "$nvjpeg_lib" "-l:$(basename "$NVJPEG_LIBRARY")" \
+    -L "$runtime_lib" "-l:$(basename "$CUDA_RUNTIME")" \
+    -Xlinker "-rpath=$nvjpeg_lib" -Xlinker "-rpath=$runtime_lib" -o "$build_dir/libjpeg_expanded_decode.so"
+fi
 "${CXX:-g++}" -std=c++17 -O3 -march=native -ffp-contract=off -shared -fPIC \
     "$source_dir/normalize.cpp" -o "$build_dir/libjpeg_normalize.so"
